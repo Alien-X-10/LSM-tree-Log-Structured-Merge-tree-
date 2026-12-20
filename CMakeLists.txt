@@ -21,6 +21,7 @@ add_library(lsm_engine STATIC
     src/storage/internal_key.cc
     src/storage/merging_iterator.cc
     src/storage/version_set.cc
+    src/storage/compaction.cc
     src/sstable/bloom_filter.cc
     src/sstable/block.cc
     src/sstable/sstable.cc
