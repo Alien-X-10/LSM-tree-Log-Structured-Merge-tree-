@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.preset }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [ asan-ubsan, tsan, release ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+
+      - name: Configure (${{ matrix.preset }})
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build (${{ matrix.preset }})
+        run: |
+          if [ "${{ matrix.preset }}" = "tsan" ]; then
+            setarch x86_64 -R cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
+          else
+            cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
+          fi
+
+      - name: Test (${{ matrix.preset }})
+        run: |
+          if [ "${{ matrix.preset }}" = "tsan" ]; then
+            setarch x86_64 -R ctest --preset ${{ matrix.preset }} --output-on-failure -j"$(nproc)"
+          else
+            ctest --preset ${{ matrix.preset }} --output-on-failure -j"$(nproc)"
+          fi
+
+      - name: Real SIGKILL crash smoke (release)
+        if: matrix.preset == 'release'
+        run: |
+          /tmp/lsm-build/release/lsm_crash_harness --cycles 20 --sync-mode sync
+          /tmp/lsm-build/release/lsm_crash_harness --cycles 10 --sync-mode group_commit
