@@ -42,7 +42,8 @@ class MemTable {
   ///   or no visible entry exists.
   [[nodiscard]] Status Get(std::string_view user_key,
                            uint64_t snapshot_seq,
-                           std::string* value) const;
+                           std::string* value,
+                           bool* is_tombstone = nullptr) const;
 
   /// Returns an internal iterator yielding canonical encoded InternalKeys.
   /// Caller must keep this MemTable alive for the lifetime of the iterator.

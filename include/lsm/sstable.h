@@ -129,9 +129,12 @@ class SSTableReader {
   /// Returns `Status::Ok()` with `*value` populated on `kPut`,
   /// `Status::NotFound()` on `kDelete` tombstone or missing key, or
   /// `Status::Corruption`/`IOError` on disk/checksum failure.
+  /// Sets `*is_tombstone = true` (when non-null) if a `kDelete` tombstone was
+  /// found so callers stop searching older SSTables.
   [[nodiscard]] Status Get(std::string_view user_key,
                            uint64_t read_seq,
-                           std::string* value) const;
+                           std::string* value,
+                           bool* is_tombstone = nullptr) const;
 
   /// Returns a lazy two-level `InternalIterator` reading data blocks via `pread()`.
   /// Caller must keep this `SSTableReader` alive while using the iterator.

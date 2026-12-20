@@ -177,7 +177,11 @@ Status MemTable::Add(uint64_t seq_no,
 
 Status MemTable::Get(std::string_view user_key,
                      uint64_t snapshot_seq,
-                     std::string* value) const {
+                     std::string* value,
+                     bool* is_tombstone) const {
+  if (is_tombstone != nullptr) {
+    *is_tombstone = false;
+  }
   if (value == nullptr) {
     return Status::InvalidArgument("MemTable::Get value pointer is null");
   }
@@ -207,6 +211,9 @@ Status MemTable::Get(std::string_view user_key,
     return Status::NotFound();
   }
   if (key.op_type == OpType::kDelete) {
+    if (is_tombstone != nullptr) {
+      *is_tombstone = true;
+    }
     return Status::NotFound();
   }
 

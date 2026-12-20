@@ -679,7 +679,11 @@ Status SSTableReader::ReadDataBlock(const BlockHandle& handle,
 
 Status SSTableReader::Get(std::string_view user_key,
                           uint64_t read_seq,
-                          std::string* value) const {
+                          std::string* value,
+                          bool* is_tombstone) const {
+  if (is_tombstone != nullptr) {
+    *is_tombstone = false;
+  }
   if (value == nullptr) {
     return Status::InvalidArgument("SSTableReader::Get value pointer is null");
   }
@@ -733,6 +737,9 @@ Status SSTableReader::Get(std::string_view user_key,
     return Status::NotFound();
   }
   if (found.op_type == OpType::kDelete) {
+    if (is_tombstone != nullptr) {
+      *is_tombstone = true;
+    }
     return Status::NotFound();
   }
   if (found.op_type != OpType::kPut) {

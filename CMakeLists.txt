@@ -62,6 +62,7 @@ add_executable(lsm_tests
     tests/db_recovery_test.cc
     tests/bloom_and_block_test.cc
     tests/sstable_test.cc
+    tests/differential_test.cc
 )
 
 target_link_libraries(lsm_tests
