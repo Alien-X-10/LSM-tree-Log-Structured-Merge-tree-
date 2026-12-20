@@ -137,3 +137,37 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
     )
     set_tests_properties(CrashHarnessSmoke PROPERTIES TIMEOUT 120)
 endif()
+
+add_executable(lsm_bench
+    tools/lsm_bench.cc
+)
+target_link_libraries(lsm_bench
+    PRIVATE
+        lsm_engine
+)
+target_compile_options(lsm_bench
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
+if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
+    add_test(
+        NAME LsmBenchSmoke
+        COMMAND lsm_bench
+            --num-keys 200
+            --ops 200
+            --value-size 128
+            --workload balanced
+            --dist zipfian
+            --memtable-kb 64
+            --l0-trigger 2
+            --l1-mb 1
+            --max-sst-kb 64
+            --bloom-bits 10
+            --label smoke_balanced_zipf
+    )
+    set_tests_properties(LsmBenchSmoke PROPERTIES TIMEOUT 60)
+endif()

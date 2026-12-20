@@ -450,7 +450,7 @@ int main(int argc, char** argv) {
         cycle_start + std::chrono::milliseconds(
                           strategy == KillStrategy::kMidCompaction ? 1500 : 900);
 
-    if (strategy == KillStrategy::kMidWrite) {
+    if (strategy == KillStrategy::kMidWrite && cycle > 0) {
       kill_deadline_armed = true;
       actual_kill = KillStrategy::kMidWrite;
       kill_deadline =
@@ -501,7 +501,15 @@ int main(int argc, char** argv) {
           cycle_start_compacts = oracle.latest_compaction_count;
         }
         if (phase_initialized && !kill_deadline_armed) {
-          if (strategy == KillStrategy::kMidFlush &&
+          if (strategy == KillStrategy::kMidWrite) {
+            // Cycle 0 waits for initial DB::Open() PHASE before arming kill
+            // jitter so the DB directory finishes creating CURRENT first.
+            kill_deadline_armed = true;
+            actual_kill = KillStrategy::kMidWrite;
+            kill_deadline =
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(write_jitter_ms(rng));
+          } else if (strategy == KillStrategy::kMidFlush &&
               oracle.latest_flush_count > cycle_start_flushes) {
             kill_deadline_armed = true;
             actual_kill = KillStrategy::kMidFlush;
@@ -600,7 +608,7 @@ int main(int argc, char** argv) {
 
     // Reopen the DB and verify every touched key against the linearizable oracle.
     Options reopen_opts;
-    reopen_opts.create_if_missing = false;
+    reopen_opts.create_if_missing = (cycle == 0);
     reopen_opts.wal_sync_mode = sync_mode;
     reopen_opts.memtable_size_bytes = 32u * 1024u;
     reopen_opts.l0_compaction_trigger = 4u;
