@@ -175,6 +175,7 @@ Status RunCompaction(const std::filesystem::path& db_dir,
       return Status::Corruption("RunCompaction source SSTable reader is null");
     }
     children.push_back(f->reader->NewIterator());
+    stats.bytes_read += f->file_size;
     edit_out->deleted_files.emplace_back(job.source_level, f->file_id);
   }
   for (const auto& f : job.target_files) {
@@ -182,6 +183,7 @@ Status RunCompaction(const std::filesystem::path& db_dir,
       return Status::Corruption("RunCompaction target SSTable reader is null");
     }
     children.push_back(f->reader->NewIterator());
+    stats.bytes_read += f->file_size;
     edit_out->deleted_files.emplace_back(job.target_level, f->file_id);
   }
 
@@ -229,6 +231,7 @@ Status RunCompaction(const std::filesystem::path& db_dir,
     meta.max_seq = current_max_seq;
     meta.reader = std::shared_ptr<SSTableReader>(std::move(raw_reader));
     edit_out->added_files.push_back(std::move(meta));
+    stats.bytes_written += builder->file_size();
     ++stats.output_files;
 
     builder.reset();

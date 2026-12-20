@@ -40,6 +40,8 @@ struct CompactionStats {
   uint64_t output_entries{0};
   uint64_t dropped_overwritten{0};
   uint64_t dropped_tombstones{0};
+  uint64_t bytes_read{0};
+  uint64_t bytes_written{0};
 };
 
 /// Returns the byte budget for sorted level `level >= 1`.

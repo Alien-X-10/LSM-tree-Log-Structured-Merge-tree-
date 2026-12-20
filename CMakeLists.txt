@@ -69,6 +69,7 @@ add_executable(lsm_tests
     tests/manifest_test.cc
     tests/compaction_test.cc
     tests/crash_fault_injection_test.cc
+    tests/metrics_test.cc
 )
 
 target_link_libraries(lsm_tests

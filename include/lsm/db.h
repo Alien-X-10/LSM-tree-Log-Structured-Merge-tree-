@@ -35,6 +35,23 @@ struct DBStats {
   uint64_t compaction_count{0};
 };
 
+/// Cumulative engine telemetry snapshot used for WA/SA and Bloom I/O metrics.
+struct EngineStats {
+  std::vector<LevelStats> levels;
+  uint64_t flush_count{0};
+  uint64_t compaction_count{0};
+  uint64_t user_bytes_written{0};
+  uint64_t wal_bytes_written{0};
+  uint64_t flush_bytes_written{0};
+  uint64_t compaction_bytes_read{0};
+  uint64_t compaction_bytes_written{0};
+  uint64_t bloom_checks{0};
+  uint64_t bloom_negatives{0};
+  uint64_t data_block_reads{0};
+  uint64_t on_disk_sst_bytes{0};
+  uint64_t total_dir_bytes{0};
+};
+
 /// Database-wide configuration options passed to `DB::Open()`.
 struct Options {
   /// Creates the database directory and initial metadata if missing.
@@ -126,6 +143,9 @@ class DB {
 
   /// Returns a snapshot of per-level SSTable counts/bytes and work counters.
   [[nodiscard]] DBStats GetLevelStats() const;
+
+  /// Returns a cumulative telemetry snapshot covering WA, SA, and Bloom/block reads.
+  [[nodiscard]] EngineStats GetStats() const;
 
   /// Returns a snapshot-isolated user-facing range iterator over live entries
   /// visible at `options.snapshot_seq` (or `LatestSequence()` when unset).

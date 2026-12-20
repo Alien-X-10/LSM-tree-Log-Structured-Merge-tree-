@@ -675,6 +675,9 @@ Status SSTableReader::ReadDataBlock(const BlockHandle& handle,
 
   std::string raw(static_cast<size_t>(handle.size), '\0');
   data_block_reads_.fetch_add(1, std::memory_order_relaxed);
+  if (stats_sink_ != nullptr) {
+    stats_sink_->data_block_reads.fetch_add(1, std::memory_order_relaxed);
+  }
   Status s = PreadAll(fd_, raw.data(), raw.size(), handle.offset);
   if (!s.ok()) {
     return s;
@@ -698,8 +701,14 @@ Status SSTableReader::Get(std::string_view user_key,
   }
 
   bloom_checks_.fetch_add(1, std::memory_order_relaxed);
+  if (stats_sink_ != nullptr) {
+    stats_sink_->bloom_checks.fetch_add(1, std::memory_order_relaxed);
+  }
   if (!bloom_filter_.MayContain(user_key)) {
     bloom_negatives_.fetch_add(1, std::memory_order_relaxed);
+    if (stats_sink_ != nullptr) {
+      stats_sink_->bloom_negatives.fetch_add(1, std::memory_order_relaxed);
+    }
     return Status::NotFound();
   }
 
@@ -769,6 +778,11 @@ void SSTableReader::ResetStats() noexcept {
   bloom_checks_.store(0, std::memory_order_relaxed);
   bloom_negatives_.store(0, std::memory_order_relaxed);
   data_block_reads_.store(0, std::memory_order_relaxed);
+}
+
+void SSTableReader::AttachStatsSink(
+    std::shared_ptr<SSTableIOStats> sink) noexcept {
+  stats_sink_ = std::move(sink);
 }
 
 }  // namespace lsm

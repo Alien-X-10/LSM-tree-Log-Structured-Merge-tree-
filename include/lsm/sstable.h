@@ -107,6 +107,15 @@ class SSTableBuilder {
   uint64_t entry_count_{0};
 };
 
+/// Shared cumulative I/O counter sink aggregated across live and retired
+/// `SSTableReader` instances so engine telemetry remains strictly monotonic
+/// across background compactions and concurrent snapshot reads.
+struct SSTableIOStats {
+  std::atomic<uint64_t> bloom_checks{0};
+  std::atomic<uint64_t> bloom_negatives{0};
+  std::atomic<uint64_t> data_block_reads{0};
+};
+
 /// Immutable, thread-safe SSTable reader backed by POSIX `pread()`.
 ///
 /// Multiple reader threads may call `Get()` and `NewIterator()` concurrently
@@ -147,6 +156,10 @@ class SSTableReader {
   /// Resets atomic ablation metrics counters to zero.
   void ResetStats() noexcept;
 
+  /// Attaches an optional shared cumulative stats sink. Must be called before
+  /// publishing this reader to concurrent threads.
+  void AttachStatsSink(std::shared_ptr<SSTableIOStats> sink) noexcept;
+
   [[nodiscard]] uint64_t bloom_checks() const noexcept {
     return bloom_checks_.load(std::memory_order_relaxed);
   }
@@ -186,6 +199,7 @@ class SSTableReader {
   mutable std::atomic<uint64_t> bloom_checks_{0};
   mutable std::atomic<uint64_t> bloom_negatives_{0};
   mutable std::atomic<uint64_t> data_block_reads_{0};
+  std::shared_ptr<SSTableIOStats> stats_sink_;
 };
 
 }  // namespace lsm

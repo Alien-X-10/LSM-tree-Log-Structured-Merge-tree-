@@ -206,6 +206,12 @@ struct DB::Impl {
   uint64_t compaction_count{0};
 
   std::atomic<uint64_t> latest_seq{0};
+  std::atomic<uint64_t> user_bytes_written{0};
+  std::atomic<uint64_t> wal_bytes_written{0};
+  std::atomic<uint64_t> flush_bytes_written{0};
+  std::atomic<uint64_t> compaction_bytes_read{0};
+  std::atomic<uint64_t> compaction_bytes_written{0};
+  std::shared_ptr<SSTableIOStats> io_stats = std::make_shared<SSTableIOStats>();
   std::thread bg_worker;
 
   void StartBackgroundWorker() {
@@ -317,11 +323,13 @@ struct DB::Impl {
     if (!s.ok()) {
       return s;
     }
+    raw_reader->AttachStatsSink(io_stats);
 
+    const uint64_t flushed_file_size = builder->file_size();
     FileMetaData meta;
     meta.file_id = sst_id;
     meta.level = 0;
-    meta.file_size = builder->file_size();
+    meta.file_size = flushed_file_size;
     meta.min_user_key = builder->min_user_key();
     meta.max_user_key = builder->max_user_key();
     meta.min_seq = min_seq;
@@ -344,6 +352,8 @@ struct DB::Impl {
     if (!s.ok()) {
       return s;
     }
+
+    flush_bytes_written.fetch_add(flushed_file_size, std::memory_order_relaxed);
 
     // Install new Version and clear imm_mem atomically before deleting old WAL.
     {
@@ -384,6 +394,11 @@ struct DB::Impl {
     if (!s.ok()) {
       return s;
     }
+    for (auto& f : edit.added_files) {
+      if (f.reader != nullptr) {
+        f.reader->AttachStatsSink(io_stats);
+      }
+    }
 
     std::shared_ptr<const Version> new_ver;
     {
@@ -402,6 +417,10 @@ struct DB::Impl {
       }
       return s;
     }
+
+    compaction_bytes_read.fetch_add(stats.bytes_read, std::memory_order_relaxed);
+    compaction_bytes_written.fetch_add(stats.bytes_written,
+                                       std::memory_order_relaxed);
 
     {
       std::lock_guard<std::mutex> lock(state_mu);
@@ -769,6 +788,10 @@ struct DB::Impl {
           if (!commit_status.ok()) {
             break;
           }
+          wal_bytes_written.fetch_add(
+              static_cast<uint64_t>(kWalHeaderSize) + w->key.size() +
+                  w->value.size(),
+              std::memory_order_relaxed);
           ++appended;
         }
 
@@ -780,6 +803,7 @@ struct DB::Impl {
 
         if (commit_status.ok()) {
           size_t inserted = 0;
+          uint64_t batch_user_bytes = 0;
           for (size_t i = 0; i < appended; ++i) {
             PendingWrite* w = batch[i];
             commit_status =
@@ -787,9 +811,13 @@ struct DB::Impl {
             if (!commit_status.ok()) {
               break;
             }
+            batch_user_bytes += static_cast<uint64_t>(w->key.size() +
+                                                      w->value.size());
             ++inserted;
           }
           if (inserted > 0) {
+            user_bytes_written.fetch_add(batch_user_bytes,
+                                         std::memory_order_relaxed);
             has_unflushed_entries = true;
             latest_seq.store(batch[inserted - 1]->seq_no,
                              std::memory_order_release);
@@ -1053,6 +1081,13 @@ Status DB::Open(const Options& options,
   impl->latest_seq.store(max_seq, std::memory_order_release);
   impl->active_mem = std::move(active_mem);
   impl->current_version = versions->current();
+  for (const auto& level_files : impl->current_version->levels) {
+    for (const auto& f : level_files) {
+      if (f->reader != nullptr) {
+        f->reader->AttachStatsSink(impl->io_stats);
+      }
+    }
+  }
   impl->versions = std::move(versions);
   impl->level_cursors.resize(impl->compaction_config.num_levels);
 
@@ -1177,6 +1212,61 @@ DBStats DB::GetLevelStats() const {
     ls.total_bytes = impl_->current_version->LevelBytes(level);
     stats.levels.push_back(ls);
   }
+  return stats;
+}
+
+EngineStats DB::GetStats() const {
+  EngineStats stats;
+  std::filesystem::path dir;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mu);
+    dir = impl_->db_dir;
+    stats.flush_count = impl_->flush_count;
+    stats.compaction_count = impl_->compaction_count;
+    const uint32_t n = impl_->current_version->num_levels();
+    stats.levels.reserve(n);
+    for (uint32_t level = 0; level < n; ++level) {
+      LevelStats ls;
+      ls.level = level;
+      ls.file_count = impl_->current_version->levels[level].size();
+      ls.total_bytes = impl_->current_version->LevelBytes(level);
+      stats.on_disk_sst_bytes += ls.total_bytes;
+      stats.levels.push_back(ls);
+    }
+  }
+
+  stats.user_bytes_written =
+      impl_->user_bytes_written.load(std::memory_order_relaxed);
+  stats.wal_bytes_written =
+      impl_->wal_bytes_written.load(std::memory_order_relaxed);
+  stats.flush_bytes_written =
+      impl_->flush_bytes_written.load(std::memory_order_relaxed);
+  stats.compaction_bytes_read =
+      impl_->compaction_bytes_read.load(std::memory_order_relaxed);
+  stats.compaction_bytes_written =
+      impl_->compaction_bytes_written.load(std::memory_order_relaxed);
+  stats.bloom_checks =
+      impl_->io_stats->bloom_checks.load(std::memory_order_relaxed);
+  stats.bloom_negatives =
+      impl_->io_stats->bloom_negatives.load(std::memory_order_relaxed);
+  stats.data_block_reads =
+      impl_->io_stats->data_block_reads.load(std::memory_order_relaxed);
+
+  std::error_code ec;
+  uint64_t dir_bytes = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) {
+      break;
+    }
+    std::error_code entry_ec;
+    if (entry.is_regular_file(entry_ec) && !entry_ec) {
+      const uintmax_t sz = entry.file_size(entry_ec);
+      if (!entry_ec) {
+        dir_bytes += static_cast<uint64_t>(sz);
+      }
+    }
+  }
+  stats.total_dir_bytes = dir_bytes;
   return stats;
 }
 
