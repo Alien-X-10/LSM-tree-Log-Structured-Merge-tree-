@@ -66,6 +66,7 @@ add_executable(lsm_tests
     tests/sstable_test.cc
     tests/differential_test.cc
     tests/manifest_test.cc
+    tests/compaction_test.cc
 )
 
 target_link_libraries(lsm_tests

@@ -99,6 +99,8 @@ TEST_F(DifferentialTest, HundredThousandOpDifferentialGate) {
   size_t scans = 0;
   size_t explicit_flushes = 0;
   size_t reopens = 0;
+  uint64_t total_flushes = 0;
+  uint64_t total_compactions = 0;
 
   for (size_t op = 1; op <= kTotalOps; ++op) {
     const uint64_t roll = rng() % 100u;
@@ -165,6 +167,10 @@ TEST_F(DifferentialTest, HundredThousandOpDifferentialGate) {
                           "ckpt_" + std::to_string(op))
                       .ok());
       model[MakeKey(kKeySpace + op)] = "ckpt_" + std::to_string(op);
+      ASSERT_TRUE(db->WaitForBackgroundWork().ok());
+      const DBStats before_reopen = db->GetLevelStats();
+      total_flushes += before_reopen.flush_count;
+      total_compactions += before_reopen.compaction_count;
       db.reset();
       opts.create_if_missing = false;
       ASSERT_TRUE(DB::Open(opts, dir, &db).ok());
@@ -173,13 +179,23 @@ TEST_F(DifferentialTest, HundredThousandOpDifferentialGate) {
     }
   }
 
+  ASSERT_TRUE(db->WaitForBackgroundWork().ok());
+  const DBStats final_stats = db->GetLevelStats();
+  total_flushes += final_stats.flush_count;
+  total_compactions += final_stats.compaction_count;
   const size_t sst_count = CountSstFiles(dir);
   std::cout << "[METRIC] 100k Differential Gate: puts=" << puts
             << ", deletes=" << deletes << ", gets=" << gets
             << ", scans=" << scans << ", explicit_flushes=" << explicit_flushes
-            << ", reopens=" << reopens << ", sst_files=" << sst_count
+            << ", reopens=" << reopens << ", total_flushes=" << total_flushes
+            << ", total_compactions=" << total_compactions
+            << ", sst_files=" << sst_count
             << ", live_keys=" << model.size() << "\n";
-  EXPECT_GE(sst_count, 20u);
+  // With M3 leveled compaction enabled, 100+ L0 flushes compact down into far
+  // fewer sorted L1+ SSTables, so verify total flush and compaction counts.
+  EXPECT_GE(total_flushes, 20u);
+  EXPECT_GE(total_compactions, 1u);
+  EXPECT_GE(sst_count, 1u);
 
   // Full scan verification before reopen.
   VerifyFullDbMatchesModel(db.get(), model);
@@ -395,8 +411,9 @@ TEST_F(DifferentialTest, ConcurrentReadsScansAndFlushing) {
       th.join();
     }
 
-    EXPECT_GT(CountSstFiles(dir), 3u);
     ASSERT_TRUE(db->Flush().ok());
+    EXPECT_GT(db->GetLevelStats().flush_count, 3u);
+    EXPECT_GE(CountSstFiles(dir), 1u);
   }
 
   // Reopen and verify final state matches every writer's last mutation.
