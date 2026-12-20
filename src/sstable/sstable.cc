@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "lsm/coding.h"
+#include "lsm/fault_injection.h"
 #include "lsm/internal_key.h"
 
 namespace lsm {
@@ -482,6 +483,14 @@ Status SSTableBuilder::Finish() {
     return s;
   }
 
+  s = MaybeInjectFault(FaultPoint::kAfterSstTmpWrite, tmp_path_.string());
+  if (!s.ok()) {
+    // Simulate an abrupt stop before rename: leave `<path>.tmp` on disk so
+    // recovery tests can verify orphan `.tmp` garbage collection.
+    abandoned_ = true;
+    return s;
+  }
+
   if (::rename(tmp_path_.c_str(), final_path_.c_str()) != 0) {
     return MakeIOError("rename SSTable tmp failed", errno);
   }
@@ -492,7 +501,7 @@ Status SSTableBuilder::Finish() {
   }
 
   finished_ = true;
-  return Status::Ok();
+  return MaybeInjectFault(FaultPoint::kAfterSstRename, final_path_.string());
 }
 
 void SSTableBuilder::Abandon() {

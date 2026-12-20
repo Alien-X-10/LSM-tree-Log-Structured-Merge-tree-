@@ -15,6 +15,7 @@ find_package(Threads REQUIRED)
 add_library(lsm_engine STATIC
     src/status.cc
     src/coding.cc
+    src/fault_injection.cc
     src/wal/wal.cc
     src/memtable/arena.cc
     src/memtable/memtable.cc
@@ -67,6 +68,7 @@ add_executable(lsm_tests
     tests/differential_test.cc
     tests/manifest_test.cc
     tests/compaction_test.cc
+    tests/crash_fault_injection_test.cc
 )
 
 target_link_libraries(lsm_tests

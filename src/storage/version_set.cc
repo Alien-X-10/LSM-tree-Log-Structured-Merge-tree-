@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "lsm/coding.h"
+#include "lsm/fault_injection.h"
 #include "lsm/sstable.h"
 
 namespace lsm {
@@ -551,6 +552,13 @@ Status VersionSet::WriteSnapshotManifest(uint64_t manifest_id,
 
   // Ensure the new manifest directory entry is durable before CURRENT swap.
   s = FsyncDir(db_dir_);
+  if (!s.ok()) {
+    const Status close_status = CloseFd(fd);
+    (void)close_status;
+    return s;
+  }
+
+  s = MaybeInjectFault(FaultPoint::kAfterManifestSync, manifest_path.string());
   if (!s.ok()) {
     const Status close_status = CloseFd(fd);
     (void)close_status;

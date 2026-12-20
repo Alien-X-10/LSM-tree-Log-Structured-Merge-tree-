@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "lsm/compaction.h"
+#include "lsm/fault_injection.h"
 #include "lsm/internal_key.h"
 #include "lsm/memtable.h"
 #include "lsm/merging_iterator.h"
@@ -296,6 +297,11 @@ struct DB::Impl {
         bg_flush_pending = false;
         work_done_cv.notify_all();
       }
+      s = MaybeInjectFault(FaultPoint::kAfterFlushManifestCommit,
+                           old_wal_path.string());
+      if (!s.ok()) {
+        return s;
+      }
       s = UnlinkIfPresent(old_wal_path);
       return s.ok() ? FsyncDir(db_dir) : s;
     }
@@ -348,6 +354,12 @@ struct DB::Impl {
       bg_flush_pending = false;
       ++flush_count;
       work_done_cv.notify_all();
+    }
+
+    s = MaybeInjectFault(FaultPoint::kAfterFlushManifestCommit,
+                         old_wal_path.string());
+    if (!s.ok()) {
+      return s;
     }
 
     s = UnlinkIfPresent(old_wal_path);
