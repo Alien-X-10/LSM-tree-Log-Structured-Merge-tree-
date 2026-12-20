@@ -51,6 +51,7 @@ FetchContent_MakeAvailable(googletest)
 
 add_executable(lsm_tests
     tests/sanity_test.cc
+    tests/coding_test.cc
 )
 
 target_link_libraries(lsm_tests
