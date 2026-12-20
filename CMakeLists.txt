@@ -19,8 +19,10 @@ add_library(lsm_engine STATIC
     src/memtable/arena.cc
     src/memtable/memtable.cc
     src/storage/internal_key.cc
+    src/storage/merging_iterator.cc
     src/sstable/bloom_filter.cc
     src/sstable/block.cc
+    src/sstable/sstable.cc
     src/db.cc
 )
 
@@ -59,6 +61,7 @@ add_executable(lsm_tests
     tests/skiplist_test.cc
     tests/db_recovery_test.cc
     tests/bloom_and_block_test.cc
+    tests/sstable_test.cc
 )
 
 target_link_libraries(lsm_tests
