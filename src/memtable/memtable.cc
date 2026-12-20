@@ -1,9 +1,12 @@
 #include "lsm/memtable.h"
 
+#include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -14,47 +17,42 @@
 namespace lsm {
 namespace {
 
-// Arena entry wire format (binary/NUL-safe, explicit little-endian):
-// [key_len:4 | user_key:key_len | seq_no:8 | op_type:1 | val_len:4 | value:val_len]
-constexpr size_t kEntryFixedOverhead = 4u + 8u + 1u + 4u;  // 17 bytes
-
-struct DecodedEntry {
-  InternalKey key;
+// Arena entry format (binary/NUL-safe, explicit little-endian):
+// [ikey_len:4 | internal_key:ikey_len | val_len:4 | value:val_len]
+// where `internal_key` is canonical `[user_key | packed_tag:8 (LE)]`.
+struct DecodedMemEntry {
+  std::string_view internal_key;
   std::string_view value;
 };
 
-DecodedEntry DecodeEntry(const char* entry) noexcept {
-  const uint32_t key_len = DecodeFixed32(entry);
-  const char* key_ptr = entry + 4;
-  const char* meta_ptr = key_ptr + key_len;
-  const uint64_t seq_no = DecodeFixed64(meta_ptr);
-  const OpType op_type = static_cast<OpType>(static_cast<uint8_t>(meta_ptr[8]));
-  const uint32_t val_len = DecodeFixed32(meta_ptr + 9);
-  const char* val_ptr = meta_ptr + 13;
+DecodedMemEntry DecodeMemEntry(const char* entry) noexcept {
+  const uint32_t ikey_len = DecodeFixed32(entry);
+  const char* ikey_ptr = entry + 4;
+  const char* val_len_ptr = ikey_ptr + ikey_len;
+  const uint32_t val_len = DecodeFixed32(val_len_ptr);
+  const char* val_ptr = val_len_ptr + 4;
 
-  DecodedEntry out;
-  out.key.user_key = std::string_view(key_ptr, key_len);
-  out.key.seq_no = seq_no;
-  out.key.op_type = op_type;
+  DecodedMemEntry out;
+  out.internal_key = std::string_view(ikey_ptr, ikey_len);
   out.value = std::string_view(val_ptr, val_len);
   return out;
 }
 
-void EncodeEntryInto(char* dst,
-                     uint64_t seq_no,
-                     uint8_t raw_op,
-                     std::string_view user_key,
-                     std::string_view value) noexcept {
-  EncodeFixed32(dst, static_cast<uint32_t>(user_key.size()));
+void EncodeMemEntryInto(char* dst,
+                        std::string_view user_key,
+                        uint64_t seq_no,
+                        uint8_t raw_op,
+                        std::string_view value) noexcept {
+  const uint32_t ikey_len =
+      static_cast<uint32_t>(user_key.size() + kInternalKeyTagSize);
+  EncodeFixed32(dst, ikey_len);
   size_t offset = 4;
   if (!user_key.empty()) {
     std::memcpy(dst + offset, user_key.data(), user_key.size());
     offset += user_key.size();
   }
-  EncodeFixed64(dst + offset, seq_no);
-  offset += 8;
-  dst[offset] = static_cast<char>(raw_op);
-  offset += 1;
+  EncodeFixed64(dst + offset, PackInternalKeyTag(seq_no, raw_op));
+  offset += kInternalKeyTagSize;
   EncodeFixed32(dst + offset, static_cast<uint32_t>(value.size()));
   offset += 4;
   if (!value.empty()) {
@@ -66,44 +64,81 @@ bool IsValidOpType(OpType op_type) noexcept {
   return op_type == OpType::kPut || op_type == OpType::kDelete;
 }
 
-}  // namespace
+using MemTableSkipList = SkipList<const char*, InternalKeyComparator>;
 
-int InternalKeyComparator::operator()(const InternalKey& a,
-                                      const InternalKey& b) const noexcept {
-  const int key_cmp = a.user_key.compare(b.user_key);
-  if (key_cmp != 0) {
-    return key_cmp;
+class MemTableIterator final : public InternalIterator {
+ public:
+  explicit MemTableIterator(const MemTableSkipList* table) : iter_(table) {}
+
+  bool Valid() const override { return iter_.Valid(); }
+
+  void SeekToFirst() override {
+    iter_.SeekToFirst();
+    CacheCurrent();
   }
-  // Newer sequence numbers sort first so MVCC snapshot seeks land directly on
-  // the latest visible version <= snapshot_seq.
-  if (a.seq_no > b.seq_no) {
-    return -1;
+
+  void Seek(std::string_view target_internal_key) override {
+    if (target_internal_key.size() < kInternalKeyTagSize ||
+        target_internal_key.size() > std::numeric_limits<uint32_t>::max()) {
+      status_ = Status::InvalidArgument(
+          "MemTableIterator::Seek target internal key invalid size");
+      return;
+    }
+    lookup_buf_.clear();
+    lookup_buf_.reserve(4u + target_internal_key.size() + 4u);
+    PutFixed32(&lookup_buf_, static_cast<uint32_t>(target_internal_key.size()));
+    lookup_buf_.append(target_internal_key.data(), target_internal_key.size());
+    PutFixed32(&lookup_buf_, 0u);
+    iter_.Seek(lookup_buf_.data());
+    CacheCurrent();
   }
-  if (a.seq_no < b.seq_no) {
-    return 1;
+
+  void Next() override {
+    assert(Valid());
+    iter_.Next();
+    CacheCurrent();
   }
-  const uint8_t raw_a = static_cast<uint8_t>(a.op_type);
-  const uint8_t raw_b = static_cast<uint8_t>(b.op_type);
-  if (raw_a > raw_b) {
-    return -1;
+
+  std::string_view key() const override {
+    assert(Valid());
+    return current_.internal_key;
   }
-  if (raw_a < raw_b) {
-    return 1;
+
+  std::string_view value() const override {
+    assert(Valid());
+    return current_.value;
   }
-  return 0;
-}
+
+  Status status() const override { return status_; }
+
+ private:
+  void CacheCurrent() {
+    if (iter_.Valid()) {
+      current_ = DecodeMemEntry(iter_.key());
+    } else {
+      current_ = DecodedMemEntry{};
+    }
+  }
+
+  MemTableSkipList::Iterator iter_;
+  DecodedMemEntry current_;
+  std::string lookup_buf_;
+  Status status_;
+};
+
+}  // namespace
 
 int InternalKeyComparator::operator()(const char* encoded_a,
                                       const char* encoded_b) const noexcept {
-  const DecodedEntry a = DecodeEntry(encoded_a);
-  const DecodedEntry b = DecodeEntry(encoded_b);
-  return (*this)(a.key, b.key);
+  const DecodedMemEntry a = DecodeMemEntry(encoded_a);
+  const DecodedMemEntry b = DecodeMemEntry(encoded_b);
+  return CompareEncodedInternalKey(a.internal_key, b.internal_key);
 }
 
 struct MemTable::Impl {
   Arena arena;
   InternalKeyComparator comparator;
-  SkipList<const char*, InternalKeyComparator> table;
+  MemTableSkipList table;
 
   Impl() : table(comparator, &arena) {}
 };
@@ -122,15 +157,20 @@ Status MemTable::Add(uint64_t seq_no,
   if (op_type == OpType::kDelete && !value.empty()) {
     return Status::InvalidArgument("kDelete MemTable entry must have empty value");
   }
-  if (user_key.size() > std::numeric_limits<uint32_t>::max() ||
+  if (seq_no > kMaxSequenceNumber) {
+    return Status::InvalidArgument("MemTable seq_no exceeds 56-bit max");
+  }
+  if (user_key.size() >
+          std::numeric_limits<uint32_t>::max() - kInternalKeyTagSize ||
       value.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::InvalidArgument("MemTable key or value exceeds uint32_t max");
   }
 
   const size_t entry_size =
-      kEntryFixedOverhead + user_key.size() + value.size();
+      4u + user_key.size() + kInternalKeyTagSize + 4u + value.size();
   char* buf = impl_->arena.Allocate(entry_size);
-  EncodeEntryInto(buf, seq_no, static_cast<uint8_t>(op_type), user_key, value);
+  EncodeMemEntryInto(buf, user_key, seq_no, static_cast<uint8_t>(op_type),
+                     value);
   impl_->table.Insert(buf);
   return Status::Ok();
 }
@@ -141,31 +181,41 @@ Status MemTable::Get(std::string_view user_key,
   if (value == nullptr) {
     return Status::InvalidArgument("MemTable::Get value pointer is null");
   }
-  if (user_key.size() > std::numeric_limits<uint32_t>::max()) {
+  if (user_key.size() >
+      std::numeric_limits<uint32_t>::max() - kInternalKeyTagSize) {
     return Status::InvalidArgument("MemTable::Get user_key exceeds uint32_t max");
   }
 
-  // Use op_type 0xFF so lookup key `(user_key, snapshot_seq, 0xFF)` orders
-  // strictly before any real entry at `(user_key, snapshot_seq, kPut/kDelete)`.
-  std::string lookup_buf(kEntryFixedOverhead + user_key.size(), '\0');
-  EncodeEntryInto(lookup_buf.data(), snapshot_seq, 0xFFu, user_key, {});
+  const uint64_t clamped_seq = std::min(snapshot_seq, kMaxSequenceNumber);
+  std::string lookup_buf(
+      4u + user_key.size() + kInternalKeyTagSize + 4u, '\0');
+  EncodeMemEntryInto(lookup_buf.data(), user_key, clamped_seq, kLookupOpType,
+                     {});
 
-  SkipList<const char*, InternalKeyComparator>::Iterator iter(&impl_->table);
+  MemTableSkipList::Iterator iter(&impl_->table);
   iter.Seek(lookup_buf.data());
   if (!iter.Valid()) {
     return Status::NotFound();
   }
 
-  const DecodedEntry entry = DecodeEntry(iter.key());
-  if (entry.key.user_key != user_key) {
+  const DecodedMemEntry entry = DecodeMemEntry(iter.key());
+  InternalKey key;
+  if (!DecodeInternalKey(entry.internal_key, &key)) {
+    return Status::Corruption("corrupt InternalKey in MemTable");
+  }
+  if (key.user_key != user_key) {
     return Status::NotFound();
   }
-  if (entry.key.op_type == OpType::kDelete) {
+  if (key.op_type == OpType::kDelete) {
     return Status::NotFound();
   }
 
   value->assign(entry.value.data(), entry.value.size());
   return Status::Ok();
+}
+
+std::unique_ptr<InternalIterator> MemTable::NewIterator() const {
+  return std::make_unique<MemTableIterator>(&impl_->table);
 }
 
 size_t MemTable::ApproximateMemoryUsage() const noexcept {

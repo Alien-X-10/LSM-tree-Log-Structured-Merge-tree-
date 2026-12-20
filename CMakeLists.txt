@@ -18,6 +18,7 @@ add_library(lsm_engine STATIC
     src/wal/wal.cc
     src/memtable/arena.cc
     src/memtable/memtable.cc
+    src/storage/internal_key.cc
     src/db.cc
 )
 
