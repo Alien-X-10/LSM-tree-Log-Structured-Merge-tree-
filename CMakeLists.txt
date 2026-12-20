@@ -54,6 +54,7 @@ add_executable(lsm_tests
     tests/coding_test.cc
     tests/wal_test.cc
     tests/skiplist_test.cc
+    tests/db_recovery_test.cc
 )
 
 target_link_libraries(lsm_tests
