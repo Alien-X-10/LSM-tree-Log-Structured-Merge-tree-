@@ -10,21 +10,24 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <deque>
-#include <iomanip>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
-#include <sstream>
+#include <set>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "lsm/compaction.h"
 #include "lsm/internal_key.h"
 #include "lsm/memtable.h"
 #include "lsm/merging_iterator.h"
 #include "lsm/sstable.h"
+#include "lsm/version_set.h"
 
 namespace lsm {
 namespace {
@@ -93,20 +96,15 @@ std::filesystem::path CleanDbPath(const std::filesystem::path& raw_path) {
   return clean;
 }
 
-std::string FormatFileName(uint64_t file_id, const char* ext) {
-  std::ostringstream oss;
-  oss << std::setw(6) << std::setfill('0') << file_id << ext;
-  return oss.str();
+bool EndsWith(std::string_view str, std::string_view suffix) noexcept {
+  return str.size() >= suffix.size() &&
+         str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-bool ParseFileId(const std::string& filename,
-                 std::string_view ext,
-                 uint64_t* id_out) noexcept {
-  if (filename.size() <= ext.size()) {
-    return false;
-  }
-  if (filename.compare(filename.size() - ext.size(), ext.size(), ext.data(),
-                       ext.size()) != 0) {
+bool ParseNumberedExt(const std::string& filename,
+                      std::string_view ext,
+                      uint64_t* id_out) noexcept {
+  if (filename.size() <= ext.size() || !EndsWith(filename, ext)) {
     return false;
   }
   const std::string_view stem(filename.data(), filename.size() - ext.size());
@@ -125,11 +123,17 @@ bool ParseFileId(const std::string& filename,
   return true;
 }
 
-using SSTableList = std::vector<std::shared_ptr<SSTableReader>>;
+Status UnlinkIfPresent(const std::filesystem::path& path) {
+  if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+    return MakeIOError("unlink failed for " + path.string(), errno);
+  }
+  return Status::Ok();
+}
 
-struct DbSnapshotState {
-  std::shared_ptr<MemTable> active_memtable;
-  std::shared_ptr<const SSTableList> sstables;  // newest-ID-first
+struct ReadPin {
+  std::shared_ptr<MemTable> active_mem;
+  std::shared_ptr<MemTable> imm_mem;
+  std::shared_ptr<const Version> version;
 };
 
 struct PendingWrite {
@@ -142,57 +146,102 @@ struct PendingWrite {
   bool done{false};
 };
 
+CompactionConfig BuildCompactionConfig(const Options& options) {
+  CompactionConfig cfg;
+  cfg.num_levels = std::max<uint32_t>(options.num_levels, 2u);
+  cfg.l0_compaction_trigger = std::max<size_t>(options.l0_compaction_trigger, 1u);
+  cfg.l1_max_bytes = options.l1_max_bytes;
+  cfg.level_size_multiplier =
+      std::max<uint64_t>(options.level_size_multiplier, 1u);
+  cfg.max_sstable_bytes = options.max_sstable_bytes;
+  cfg.bloom_bits_per_key = options.bloom_bits_per_key;
+  return cfg;
+}
+
 }  // namespace
 
+// Lock ordering invariant (strict DAG, never reverse):
+//   write_mu -> manifest_mu -> state_mu
 struct DB::Impl {
   std::filesystem::path db_dir;
   Options options;
+  CompactionConfig compaction_config;
 
+  // Protected by write_mu (while committing == true):
   std::unique_ptr<WALWriter> wal;
   std::filesystem::path current_wal_path;
+  uint64_t current_wal_id{1};
   bool has_unflushed_entries{false};
-  uint64_t next_file_id{1};
-
-  mutable std::mutex state_mu;
-  std::shared_ptr<const DbSnapshotState> state;
+  uint64_t next_seq{1};
 
   std::mutex write_mu;
   std::condition_variable write_cv;
   std::deque<PendingWrite*> pending;
   bool committing{false};
   bool closed{false};
-  uint64_t next_seq{1};
-  std::atomic<uint64_t> latest_seq{0};
 
-  std::shared_ptr<const DbSnapshotState> CaptureState(
-      std::optional<uint64_t> snapshot_seq,
-      uint64_t* read_seq_out) const {
-    std::lock_guard<std::mutex> lock(state_mu);
-    *read_seq_out = snapshot_seq.value_or(
-        latest_seq.load(std::memory_order_acquire));
-    return state;
+  // Protected by manifest_mu:
+  std::mutex manifest_mu;
+  std::unique_ptr<VersionSet> versions;
+
+  // Protected by state_mu (short, non-I/O critical sections only):
+  mutable std::mutex state_mu;
+  std::condition_variable bg_cv;
+  std::condition_variable work_done_cv;
+  std::shared_ptr<MemTable> active_mem;
+  std::shared_ptr<MemTable> imm_mem;
+  std::filesystem::path imm_wal_path;
+  uint64_t imm_new_log_number{0};
+  uint64_t imm_max_seq{0};
+  std::shared_ptr<const Version> current_version;
+  std::multiset<uint64_t> active_snapshots;
+  std::map<const Snapshot*, std::unique_ptr<Snapshot>> snapshot_storage;
+  std::vector<std::string> level_cursors;
+  bool bg_flush_pending{false};
+  bool bg_working{false};
+  bool shutting_down{false};
+  Status bg_error;
+  uint64_t flush_count{0};
+  uint64_t compaction_count{0};
+
+  std::atomic<uint64_t> latest_seq{0};
+  std::thread bg_worker;
+
+  void StartBackgroundWorker() {
+    bg_worker = std::thread([this]() { BackgroundLoop(); });
   }
 
-  // Must be called exclusively while `committing == true`.
-  Status FlushLocked() {
-    if (!has_unflushed_entries) {
-      return Status::Ok();
-    }
-
-    std::shared_ptr<const DbSnapshotState> current_state;
-    {
+  void RecordBgError(const Status& status) {
+    if (!status.ok()) {
       std::lock_guard<std::mutex> lock(state_mu);
-      current_state = state;
+      if (bg_error.ok()) {
+        bg_error = status;
+      }
+      work_done_cv.notify_all();
     }
+  }
 
-    const uint64_t sst_id = next_file_id;
-    const uint64_t new_wal_id = next_file_id + 1;
+  uint64_t OldestSnapshotSeqLocked() const noexcept {
+    const uint64_t latest = latest_seq.load(std::memory_order_acquire);
+    if (active_snapshots.empty()) {
+      return latest;
+    }
+    return std::min(latest, *active_snapshots.begin());
+  }
+
+  // Executes flush of `imm_mem` to L0 and unlinks old WAL after manifest fsync.
+  Status ExecuteFlush(std::shared_ptr<MemTable> mem_to_flush,
+                      uint64_t new_log_number,
+                      std::filesystem::path old_wal_path,
+                      uint64_t flush_max_seq) {
+    uint64_t sst_id = 0;
+    {
+      std::lock_guard<std::mutex> lock(manifest_mu);
+      sst_id = versions->AllocateFileId();
+    }
     const std::filesystem::path sst_path =
-        db_dir / FormatFileName(sst_id, ".sst");
-    const std::filesystem::path new_wal_path =
-        db_dir / FormatFileName(new_wal_id, ".wal");
+        db_dir / VersionSet::NumberedFileName(sst_id, ".sst");
 
-    // 1. Write sorted active MemTable entries to new SSTable atomically.
     std::unique_ptr<SSTableBuilder> builder;
     Status s =
         SSTableBuilder::Open(sst_path, options.bloom_bits_per_key, &builder);
@@ -200,8 +249,17 @@ struct DB::Impl {
       return s;
     }
 
-    auto it = current_state->active_memtable->NewIterator();
+    uint64_t min_seq = std::numeric_limits<uint64_t>::max();
+    uint64_t max_seq = 0;
+    auto it = mem_to_flush->NewIterator();
     for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      InternalKey ikey;
+      if (!it->DecodeKey(&ikey)) {
+        builder->Abandon();
+        return Status::Corruption("corrupt InternalKey while flushing MemTable");
+      }
+      min_seq = std::min(min_seq, ikey.seq_no);
+      max_seq = std::max(max_seq, ikey.seq_no);
       s = builder->Add(it->key(), it->value());
       if (!s.ok()) {
         builder->Abandon();
@@ -214,61 +272,297 @@ struct DB::Impl {
       return iter_status;
     }
 
+    if (builder->entry_count() == 0) {
+      builder->Abandon();
+      VersionEdit edit;
+      edit.log_number = new_log_number;
+      edit.last_sequence = flush_max_seq;
+      std::shared_ptr<const Version> new_ver;
+      {
+        std::lock_guard<std::mutex> lock(manifest_mu);
+        s = versions->LogAndApply(&edit);
+        if (s.ok()) {
+          new_ver = versions->current();
+        }
+      }
+      if (!s.ok()) {
+        return s;
+      }
+      {
+        std::lock_guard<std::mutex> lock(state_mu);
+        current_version = std::move(new_ver);
+        imm_mem.reset();
+        imm_wal_path.clear();
+        bg_flush_pending = false;
+        work_done_cv.notify_all();
+      }
+      s = UnlinkIfPresent(old_wal_path);
+      return s.ok() ? FsyncDir(db_dir) : s;
+    }
+
     s = builder->Finish();
     if (!s.ok()) {
       builder->Abandon();
       return s;
     }
 
-    // 2. Open the newly committed SSTable reader.
-    std::unique_ptr<SSTableReader> raw_sst;
-    s = SSTableReader::Open(sst_path, &raw_sst);
-    if (!s.ok()) {
-      return s;
-    }
-    std::shared_ptr<SSTableReader> new_sst(std::move(raw_sst));
-
-    // 3. Create the replacement WAL before swapping state (syncs db_dir).
-    std::unique_ptr<WALWriter> new_wal;
-    s = WALWriter::Open(new_wal_path, SyncMode::kNone, &new_wal);
+    std::unique_ptr<SSTableReader> raw_reader;
+    s = SSTableReader::Open(sst_path, &raw_reader);
     if (!s.ok()) {
       return s;
     }
 
-    // 4. Atomically publish fresh MemTable + new SSTable at index 0 (newest).
-    auto new_sstables = std::make_shared<SSTableList>();
-    new_sstables->reserve(current_state->sstables->size() + 1);
-    new_sstables->push_back(std::move(new_sst));
-    for (const auto& existing : *current_state->sstables) {
-      new_sstables->push_back(existing);
+    FileMetaData meta;
+    meta.file_id = sst_id;
+    meta.level = 0;
+    meta.file_size = builder->file_size();
+    meta.min_user_key = builder->min_user_key();
+    meta.max_user_key = builder->max_user_key();
+    meta.min_seq = min_seq;
+    meta.max_seq = max_seq;
+    meta.reader = std::shared_ptr<SSTableReader>(std::move(raw_reader));
+
+    VersionEdit edit;
+    edit.log_number = new_log_number;
+    edit.last_sequence = std::max(flush_max_seq, max_seq);
+    edit.added_files.push_back(std::move(meta));
+
+    std::shared_ptr<const Version> new_ver;
+    {
+      std::lock_guard<std::mutex> lock(manifest_mu);
+      s = versions->LogAndApply(&edit);
+      if (s.ok()) {
+        new_ver = versions->current();
+      }
+    }
+    if (!s.ok()) {
+      return s;
     }
 
-    auto new_state = std::make_shared<DbSnapshotState>();
-    new_state->active_memtable = std::make_shared<MemTable>();
-    new_state->sstables = std::move(new_sstables);
+    // Install new Version and clear imm_mem atomically before deleting old WAL.
     {
       std::lock_guard<std::mutex> lock(state_mu);
-      state = std::move(new_state);
+      current_version = std::move(new_ver);
+      imm_mem.reset();
+      imm_wal_path.clear();
+      bg_flush_pending = false;
+      ++flush_count;
+      work_done_cv.notify_all();
     }
 
-    next_file_id = new_wal_id + 1;
-    has_unflushed_entries = false;
+    s = UnlinkIfPresent(old_wal_path);
+    if (!s.ok()) {
+      return s;
+    }
+    return FsyncDir(db_dir);
+  }
 
+  Status ExecuteCompactionJob(const std::shared_ptr<const Version>& base_ver,
+                              const CompactionJob& job,
+                              uint64_t oldest_snapshot_seq) {
+    auto alloc_id = [this]() -> uint64_t {
+      std::lock_guard<std::mutex> lock(manifest_mu);
+      return versions->AllocateFileId();
+    };
+
+    VersionEdit edit;
+    CompactionStats stats;
+    Status s = RunCompaction(db_dir, compaction_config, *base_ver, job,
+                             oldest_snapshot_seq, alloc_id, &edit, &stats);
+    if (!s.ok()) {
+      return s;
+    }
+
+    std::shared_ptr<const Version> new_ver;
+    {
+      std::lock_guard<std::mutex> lock(manifest_mu);
+      s = versions->LogAndApply(&edit);
+      if (s.ok()) {
+        new_ver = versions->current();
+      }
+    }
+    if (!s.ok()) {
+      // Unlink newly created uncommitted SSTable files.
+      for (const auto& f : edit.added_files) {
+        const Status ignored = UnlinkIfPresent(
+            db_dir / VersionSet::NumberedFileName(f.file_id, ".sst"));
+        (void)ignored;
+      }
+      return s;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      current_version = std::move(new_ver);
+      ++compaction_count;
+      work_done_cv.notify_all();
+    }
+
+    // Unlink obsolete input SSTables only after MANIFEST fsync + Version swap.
+    // Open SSTableReader fds remain valid on POSIX until old Versions drop.
+    bool deleted_any = false;
+    for (const auto& [level, file_id] : edit.deleted_files) {
+      (void)level;
+      s = UnlinkIfPresent(db_dir / VersionSet::NumberedFileName(file_id, ".sst"));
+      if (!s.ok()) {
+        return s;
+      }
+      deleted_any = true;
+    }
+    if (deleted_any) {
+      return FsyncDir(db_dir);
+    }
+    return Status::Ok();
+  }
+
+  void BackgroundLoop() {
+    while (true) {
+      std::shared_ptr<MemTable> mem_to_flush;
+      uint64_t new_log_number = 0;
+      std::filesystem::path old_wal_path;
+      uint64_t flush_max_seq = 0;
+
+      std::shared_ptr<const Version> base_ver;
+      CompactionJob job;
+      uint64_t oldest_snapshot = 0;
+      bool do_flush = false;
+      bool do_compact = false;
+
+      {
+        std::unique_lock<std::mutex> lock(state_mu);
+        bg_cv.wait(lock, [&]() {
+          if (shutting_down || !bg_error.ok()) {
+            return true;
+          }
+          if (bg_working) {
+            return false;
+          }
+          if (bg_flush_pending && imm_mem != nullptr) {
+            return true;
+          }
+          CompactionJob probe;
+          return PickCompaction(*current_version, compaction_config, nullptr,
+                                &probe);
+        });
+
+        if (shutting_down || !bg_error.ok()) {
+          work_done_cv.notify_all();
+          return;
+        }
+
+        bg_working = true;
+        if (bg_flush_pending && imm_mem != nullptr) {
+          do_flush = true;
+          mem_to_flush = imm_mem;
+          new_log_number = imm_new_log_number;
+          old_wal_path = imm_wal_path;
+          flush_max_seq = imm_max_seq;
+        } else if (PickCompaction(*current_version, compaction_config,
+                                  &level_cursors, &job)) {
+          do_compact = true;
+          base_ver = current_version;
+          oldest_snapshot = OldestSnapshotSeqLocked();
+        } else {
+          bg_working = false;
+          work_done_cv.notify_all();
+          continue;
+        }
+      }
+
+      Status work_status = Status::Ok();
+      if (do_flush) {
+        work_status = ExecuteFlush(std::move(mem_to_flush), new_log_number,
+                                   std::move(old_wal_path), flush_max_seq);
+      } else if (do_compact) {
+        work_status = ExecuteCompactionJob(base_ver, job, oldest_snapshot);
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(state_mu);
+        if (!work_status.ok() && bg_error.ok()) {
+          bg_error = work_status;
+        }
+        bg_working = false;
+        work_done_cv.notify_all();
+      }
+    }
+  }
+
+  // Must be called exclusively while `committing == true` (write_mu released).
+  Status FreezeMemTableLocked() {
+    {
+      std::unique_lock<std::mutex> lock(state_mu);
+      work_done_cv.wait(lock, [&]() {
+        return imm_mem == nullptr || shutting_down || !bg_error.ok();
+      });
+      if (!bg_error.ok()) {
+        return bg_error;
+      }
+      if (shutting_down) {
+        return Status::InvalidArgument("DB is shutting down");
+      }
+    }
+
+    if (!has_unflushed_entries) {
+      return Status::Ok();
+    }
+
+    uint64_t new_wal_id = 0;
+    {
+      std::lock_guard<std::mutex> lock(manifest_mu);
+      new_wal_id = versions->AllocateFileId();
+    }
+    const std::filesystem::path new_wal_path =
+        db_dir / VersionSet::NumberedFileName(new_wal_id, ".wal");
+
+    std::unique_ptr<WALWriter> new_wal;
+    Status s = WALWriter::Open(new_wal_path, SyncMode::kNone, &new_wal);
+    if (!s.ok()) {
+      return s;
+    }
+
+    auto new_mem = std::make_shared<MemTable>();
     std::unique_ptr<WALWriter> old_wal = std::move(wal);
     const std::filesystem::path old_wal_path = std::move(current_wal_path);
+    const uint64_t seq_at_freeze = latest_seq.load(std::memory_order_acquire);
+
     wal = std::move(new_wal);
     current_wal_path = new_wal_path;
+    current_wal_id = new_wal_id;
+    has_unflushed_entries = false;
 
-    // 5. Close and unlink the superseded WAL, then fsync the directory.
     s = old_wal->Close();
     if (!s.ok()) {
       return s;
     }
-    if (::unlink(old_wal_path.c_str()) != 0 && errno != ENOENT) {
-      return MakeIOError("unlink old WAL failed for " + old_wal_path.string(),
-                         errno);
+
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      imm_mem = active_mem;
+      imm_wal_path = old_wal_path;
+      imm_new_log_number = new_wal_id;
+      imm_max_seq = seq_at_freeze;
+      active_mem = std::move(new_mem);
+      bg_flush_pending = true;
+      bg_cv.notify_one();
     }
-    return FsyncDir(db_dir);
+    return Status::Ok();
+  }
+
+  Status WaitForBackgroundWork() {
+    std::unique_lock<std::mutex> lock(state_mu);
+    work_done_cv.wait(lock, [&]() {
+      if (shutting_down || !bg_error.ok()) {
+        return true;
+      }
+      if (bg_working || bg_flush_pending || imm_mem != nullptr) {
+        return false;
+      }
+      CompactionJob probe;
+      return !PickCompaction(*current_version, compaction_config, nullptr,
+                             &probe);
+    });
+    return bg_error;
   }
 
   Status Flush() {
@@ -283,14 +577,86 @@ struct DB::Impl {
       committing = true;
     }
 
-    const Status flush_status = FlushLocked();
+    const Status freeze_status = FreezeMemTableLocked();
 
     {
       std::lock_guard<std::mutex> lock(write_mu);
       committing = false;
     }
     write_cv.notify_all();
-    return flush_status;
+
+    if (!freeze_status.ok()) {
+      return freeze_status;
+    }
+    return WaitForBackgroundWork();
+  }
+
+  Status CompactLevel(uint32_t source_level) {
+    if (source_level + 1 >= compaction_config.num_levels) {
+      return Status::InvalidArgument("source_level has no deeper level");
+    }
+
+    std::shared_ptr<const Version> base_ver;
+    CompactionJob job;
+    uint64_t oldest_snapshot = 0;
+
+    {
+      std::unique_lock<std::mutex> lock(state_mu);
+      work_done_cv.wait(lock, [&]() {
+        return shutting_down || !bg_error.ok() ||
+               (!bg_working && !bg_flush_pending && imm_mem == nullptr);
+      });
+      if (!bg_error.ok()) {
+        return bg_error;
+      }
+      if (shutting_down) {
+        return Status::InvalidArgument("DB is shutting down");
+      }
+      if (!PickCompactionForLevel(*current_version, source_level,
+                                  compaction_config, &job)) {
+        return Status::Ok();
+      }
+      bg_working = true;
+      base_ver = current_version;
+      oldest_snapshot = OldestSnapshotSeqLocked();
+    }
+
+    const Status s = ExecuteCompactionJob(base_ver, job, oldest_snapshot);
+
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      if (!s.ok() && bg_error.ok()) {
+        bg_error = s;
+      }
+      bg_working = false;
+      bg_cv.notify_one();
+      work_done_cv.notify_all();
+    }
+    return s;
+  }
+
+  Status CompactAll() {
+    Status s = Flush();
+    if (!s.ok()) {
+      return s;
+    }
+    for (uint32_t level = 0; level + 1 < compaction_config.num_levels; ++level) {
+      while (true) {
+        bool has_files = false;
+        {
+          std::lock_guard<std::mutex> lock(state_mu);
+          has_files = !current_version->levels[level].empty();
+        }
+        if (!has_files) {
+          break;
+        }
+        s = CompactLevel(level);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+    }
+    return WaitForBackgroundWork();
   }
 
   Status Write(const WriteOptions& wopts,
@@ -361,64 +727,68 @@ struct DB::Impl {
       }
     }
 
-    // Grab current active MemTable (only mutated by this leader while committing).
-    std::shared_ptr<MemTable> active_mem;
+    std::shared_ptr<MemTable> cur_mem;
+    Status prior_bg_error;
     {
       std::lock_guard<std::mutex> lock(state_mu);
-      active_mem = state->active_memtable;
+      cur_mem = active_mem;
+      prior_bg_error = bg_error;
     }
 
-    Status commit_status = Status::Ok();
-    size_t appended = 0;
-    const uint64_t base_seq = next_seq;
-    if (base_seq > kMaxSequenceNumber ||
-        batch.size() > static_cast<size_t>(kMaxSequenceNumber - base_seq + 1)) {
-      commit_status = Status::InvalidArgument("sequence number space exhausted");
-    } else {
-      for (size_t i = 0; i < batch.size(); ++i) {
-        PendingWrite* w = batch[i];
-        w->seq_no = base_seq + static_cast<uint64_t>(i);
-        WalRecord rec;
-        rec.op_type = w->op_type;
-        rec.seq_no = w->seq_no;
-        rec.key.assign(w->key.data(), w->key.size());
-        rec.value.assign(w->value.data(), w->value.size());
-
-        commit_status = wal->Append(rec);
-        if (!commit_status.ok()) {
-          break;
-        }
-        ++appended;
-      }
-
-      next_seq += static_cast<uint64_t>(appended);
-
-      if (commit_status.ok() && need_sync) {
-        commit_status = wal->Sync();
-      }
-
-      if (commit_status.ok()) {
-        size_t inserted = 0;
-        for (size_t i = 0; i < appended; ++i) {
+    Status commit_status = prior_bg_error;
+    if (commit_status.ok()) {
+      size_t appended = 0;
+      const uint64_t base_seq = next_seq;
+      if (base_seq > kMaxSequenceNumber ||
+          batch.size() > static_cast<size_t>(kMaxSequenceNumber - base_seq + 1)) {
+        commit_status =
+            Status::InvalidArgument("sequence number space exhausted");
+      } else {
+        for (size_t i = 0; i < batch.size(); ++i) {
           PendingWrite* w = batch[i];
-          commit_status =
-              active_mem->Add(w->seq_no, w->op_type, w->key, w->value);
+          w->seq_no = base_seq + static_cast<uint64_t>(i);
+          WalRecord rec;
+          rec.op_type = w->op_type;
+          rec.seq_no = w->seq_no;
+          rec.key.assign(w->key.data(), w->key.size());
+          rec.value.assign(w->value.data(), w->value.size());
+
+          commit_status = wal->Append(rec);
           if (!commit_status.ok()) {
             break;
           }
-          ++inserted;
+          ++appended;
         }
-        if (inserted > 0) {
-          has_unflushed_entries = true;
-          latest_seq.store(batch[inserted - 1]->seq_no,
-                           std::memory_order_release);
-        }
-      }
 
-      if (commit_status.ok() && has_unflushed_entries &&
-          options.memtable_size_bytes > 0 &&
-          active_mem->ApproximateMemoryUsage() >= options.memtable_size_bytes) {
-        commit_status = FlushLocked();
+        next_seq += static_cast<uint64_t>(appended);
+
+        if (commit_status.ok() && need_sync) {
+          commit_status = wal->Sync();
+        }
+
+        if (commit_status.ok()) {
+          size_t inserted = 0;
+          for (size_t i = 0; i < appended; ++i) {
+            PendingWrite* w = batch[i];
+            commit_status =
+                cur_mem->Add(w->seq_no, w->op_type, w->key, w->value);
+            if (!commit_status.ok()) {
+              break;
+            }
+            ++inserted;
+          }
+          if (inserted > 0) {
+            has_unflushed_entries = true;
+            latest_seq.store(batch[inserted - 1]->seq_no,
+                             std::memory_order_release);
+          }
+        }
+
+        if (commit_status.ok() && has_unflushed_entries &&
+            options.memtable_size_bytes > 0 &&
+            cur_mem->ApproximateMemoryUsage() >= options.memtable_size_bytes) {
+          commit_status = FreezeMemTableLocked();
+        }
       }
     }
 
@@ -434,8 +804,19 @@ struct DB::Impl {
     return req.status;
   }
 
+  ReadPin CaptureReadPin(std::optional<uint64_t> snapshot_seq,
+                         uint64_t* read_seq_out) const {
+    ReadPin pin;
+    std::lock_guard<std::mutex> lock(state_mu);
+    pin.active_mem = active_mem;
+    pin.imm_mem = imm_mem;
+    pin.version = current_version;
+    *read_seq_out =
+        snapshot_seq.value_or(latest_seq.load(std::memory_order_acquire));
+    return pin;
+  }
+
   void Shutdown() {
-    std::unique_ptr<WALWriter> wal_to_close;
     {
       std::unique_lock<std::mutex> lock(write_mu);
       write_cv.wait(lock, [&]() { return !committing && pending.empty(); });
@@ -443,11 +824,23 @@ struct DB::Impl {
         return;
       }
       closed = true;
-      wal_to_close = std::move(wal);
     }
-    if (wal_to_close != nullptr) {
-      const Status close_status = wal_to_close->Close();
+
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      shutting_down = true;
+      bg_cv.notify_all();
+      work_done_cv.notify_all();
+    }
+
+    if (bg_worker.joinable()) {
+      bg_worker.join();
+    }
+
+    if (wal != nullptr) {
+      const Status close_status = wal->Close();
       (void)close_status;
+      wal.reset();
     }
   }
 };
@@ -473,6 +866,9 @@ Status DB::Open(const Options& options,
   }
   if (!IsValidSyncMode(options.wal_sync_mode)) {
     return Status::InvalidArgument("DB::Open invalid wal_sync_mode");
+  }
+  if (options.num_levels < 2u) {
+    return Status::InvalidArgument("DB::Open num_levels must be >= 2");
   }
 
   const std::filesystem::path clean_dir = CleanDbPath(db_path);
@@ -507,16 +903,35 @@ Status DB::Open(const Options& options,
       return Status::InvalidArgument("db_path is not a directory: " +
                                      clean_dir.string());
     }
+    if (!options.create_if_missing &&
+        !std::filesystem::exists(clean_dir / "CURRENT", ec)) {
+      return Status::NotFound("CURRENT manifest pointer does not exist in: " +
+                              clean_dir.string());
+    }
   }
 
-  // Scan directory: remove orphan *.sst.tmp files, discover *.sst and *.wal.
+  // 1. Recover VersionSet via CURRENT + MANIFEST.
+  auto versions = std::make_unique<VersionSet>(clean_dir, options.num_levels);
+  Status s = versions->Recover();
+  if (!s.ok()) {
+    return s;
+  }
+
+  const std::set<uint64_t> live_sst_ids = versions->LiveFileIds();
+  const uint64_t min_wal_id = versions->log_number();
+  const uint64_t active_manifest_id = versions->manifest_file_number();
+
+  // 2. Startup orphan garbage collection:
+  //    - all *.tmp files (orphan *.sst.tmp, CURRENT.tmp)
+  //    - unreferenced *.sst files
+  //    - obsolete *.wal files (id < log_number)
+  //    - obsolete MANIFEST-* files (id != active_manifest_id)
   struct FileEntry {
     uint64_t id{0};
     std::filesystem::path path;
   };
-  std::vector<FileEntry> sst_files;
   std::vector<FileEntry> wal_files;
-  bool removed_tmp = false;
+  bool deleted_any = false;
 
   for (const auto& entry : std::filesystem::directory_iterator(clean_dir, ec)) {
     if (ec) {
@@ -524,79 +939,71 @@ Status DB::Open(const Options& options,
     }
     const std::string name = entry.path().filename().string();
     uint64_t id = 0;
-    if (ParseFileId(name, ".sst.tmp", &id)) {
-      if (::unlink(entry.path().c_str()) != 0 && errno != ENOENT) {
-        return MakeIOError("remove orphan tmp SST failed for " +
-                               entry.path().string(),
-                           errno);
+    if (EndsWith(name, ".tmp")) {
+      s = UnlinkIfPresent(entry.path());
+      if (!s.ok()) {
+        return s;
       }
-      removed_tmp = true;
-    } else if (ParseFileId(name, ".sst", &id)) {
-      sst_files.push_back({id, entry.path()});
-    } else if (ParseFileId(name, ".wal", &id)) {
-      wal_files.push_back({id, entry.path()});
+      deleted_any = true;
+    } else if (ParseNumberedExt(name, ".sst", &id)) {
+      if (live_sst_ids.count(id) == 0) {
+        s = UnlinkIfPresent(entry.path());
+        if (!s.ok()) {
+          return s;
+        }
+        deleted_any = true;
+      }
+    } else if (ParseNumberedExt(name, ".wal", &id)) {
+      if (id < min_wal_id) {
+        s = UnlinkIfPresent(entry.path());
+        if (!s.ok()) {
+          return s;
+        }
+        deleted_any = true;
+      } else {
+        wal_files.push_back({id, entry.path()});
+      }
+    } else if (VersionSet::ParseManifestFileName(name, &id)) {
+      if (id != active_manifest_id) {
+        s = UnlinkIfPresent(entry.path());
+        if (!s.ok()) {
+          return s;
+        }
+        deleted_any = true;
+      }
     }
   }
   if (ec) {
     return Status::IOError("directory iteration failed: " + ec.message());
   }
-  if (removed_tmp) {
-    const Status dir_sync = FsyncDir(clean_dir);
-    if (!dir_sync.ok()) {
-      return dir_sync;
-    }
-  }
-
-  // Sort SSTables newest-ID-first; WALs oldest-ID-first.
-  std::sort(sst_files.begin(), sst_files.end(),
-            [](const FileEntry& a, const FileEntry& b) { return a.id > b.id; });
-  std::sort(wal_files.begin(), wal_files.end(),
-            [](const FileEntry& a, const FileEntry& b) { return a.id < b.id; });
-
-  uint64_t max_file_id = 0;
-  uint64_t max_seq_no = 0;
-
-  auto sstables = std::make_shared<SSTableList>();
-  sstables->reserve(sst_files.size());
-  for (const auto& fe : sst_files) {
-    max_file_id = std::max(max_file_id, fe.id);
-    std::unique_ptr<SSTableReader> raw_reader;
-    Status s = SSTableReader::Open(fe.path, &raw_reader);
+  if (deleted_any) {
+    s = FsyncDir(clean_dir);
     if (!s.ok()) {
       return s;
     }
-    // Recover max sequence number across SSTable entries (including tombstones).
-    auto it = raw_reader->NewIterator();
-    for (it->SeekToFirst(); it->Valid(); it->Next()) {
-      InternalKey ikey;
-      if (!it->DecodeKey(&ikey)) {
-        return Status::Corruption("corrupt InternalKey while scanning SSTable");
-      }
-      max_seq_no = std::max(max_seq_no, ikey.seq_no);
-    }
-    if (!it->status().ok()) {
-      return it->status();
-    }
-    sstables->emplace_back(std::move(raw_reader));
   }
 
-  auto active_memtable = std::make_shared<MemTable>();
+  // 3. Replay all live WALs (id >= log_number) oldest-ID-first into active_mem.
+  std::sort(wal_files.begin(), wal_files.end(),
+            [](const FileEntry& a, const FileEntry& b) { return a.id < b.id; });
+
+  auto active_mem = std::make_shared<MemTable>();
+  uint64_t max_seq = versions->last_sequence();
   bool has_unflushed_entries = false;
   for (const auto& fe : wal_files) {
-    max_file_id = std::max(max_file_id, fe.id);
     std::unique_ptr<WALReader> reader;
-    Status s = WALReader::Open(fe.path, &reader);
+    s = WALReader::Open(fe.path, &reader);
     if (!s.ok()) {
       return s;
     }
     s = reader->Replay([&](const WalRecord& record) {
-      const Status add_status = active_memtable->Add(
+      const Status add_status = active_mem->Add(
           record.seq_no, record.op_type, record.key, record.value);
       if (!add_status.ok()) {
         return add_status;
       }
       has_unflushed_entries = true;
-      max_seq_no = std::max(max_seq_no, record.seq_no);
+      max_seq = std::max(max_seq, record.seq_no);
       return Status::Ok();
     });
     if (!s.ok()) {
@@ -604,47 +1011,39 @@ Status DB::Open(const Options& options,
     }
   }
 
-  if (wal_files.empty() && sst_files.empty() && !options.create_if_missing) {
-    return Status::NotFound("database files do not exist in: " +
-                            clean_dir.string());
-  }
-
-  if (max_seq_no >= kMaxSequenceNumber) {
+  if (max_seq >= kMaxSequenceNumber) {
     return Status::Corruption("replayed sequence number overflow");
   }
 
-  uint64_t active_wal_id = 0;
-  std::filesystem::path active_wal_path;
+  // 4. Select active WAL file (newest live WAL, or fresh log_number).
+  uint64_t active_wal_id = min_wal_id;
+  std::filesystem::path active_wal_path =
+      clean_dir / VersionSet::NumberedFileName(active_wal_id, ".wal");
   if (!wal_files.empty()) {
     active_wal_id = wal_files.back().id;
     active_wal_path = wal_files.back().path;
-  } else {
-    active_wal_id = max_file_id + 1;
-    active_wal_path = clean_dir / FormatFileName(active_wal_id, ".wal");
   }
 
   auto impl = std::make_unique<Impl>();
   impl->db_dir = clean_dir;
   impl->options = options;
-  impl->has_unflushed_entries = has_unflushed_entries;
-  impl->next_file_id = std::max(max_file_id, active_wal_id) + 1;
-  impl->next_seq = max_seq_no + 1;
-  impl->latest_seq.store(max_seq_no, std::memory_order_release);
-
-  auto initial_state = std::make_shared<DbSnapshotState>();
-  initial_state->active_memtable = std::move(active_memtable);
-  initial_state->sstables = std::move(sstables);
-  impl->state = std::move(initial_state);
+  impl->compaction_config = BuildCompactionConfig(options);
+  impl->current_wal_id = active_wal_id;
   impl->current_wal_path = active_wal_path;
+  impl->has_unflushed_entries = has_unflushed_entries;
+  impl->next_seq = max_seq + 1;
+  impl->latest_seq.store(max_seq, std::memory_order_release);
+  impl->active_mem = std::move(active_mem);
+  impl->current_version = versions->current();
+  impl->versions = std::move(versions);
+  impl->level_cursors.resize(impl->compaction_config.num_levels);
 
-  // DB coordinates per-write SyncMode and batching above the WAL so sequence
-  // numbers match exact on-disk order and a single fsync covers each batch.
-  const Status open_status =
-      WALWriter::Open(active_wal_path, SyncMode::kNone, &impl->wal);
-  if (!open_status.ok()) {
-    return open_status;
+  s = WALWriter::Open(active_wal_path, SyncMode::kNone, &impl->wal);
+  if (!s.ok()) {
+    return s;
   }
 
+  impl->StartBackgroundWorker();
   db_out->reset(new DB(std::move(impl)));
   return Status::Ok();
 }
@@ -667,18 +1066,36 @@ Status DB::Get(const ReadOptions& options,
   }
 
   uint64_t read_seq = 0;
-  const std::shared_ptr<const DbSnapshotState> snapshot =
-      impl_->CaptureState(options.snapshot_seq, &read_seq);
+  const ReadPin pin = impl_->CaptureReadPin(options.snapshot_seq, &read_seq);
 
   bool is_tombstone = false;
-  Status s =
-      snapshot->active_memtable->Get(key, read_seq, value, &is_tombstone);
+  Status s = pin.active_mem->Get(key, read_seq, value, &is_tombstone);
   if (s.ok() || is_tombstone || !s.IsNotFound()) {
     return s;
   }
 
-  for (const auto& sst : *snapshot->sstables) {
-    s = sst->Get(key, read_seq, value, &is_tombstone);
+  if (pin.imm_mem != nullptr) {
+    s = pin.imm_mem->Get(key, read_seq, value, &is_tombstone);
+    if (s.ok() || is_tombstone || !s.IsNotFound()) {
+      return s;
+    }
+  }
+
+  // L0: overlapping files, sorted newest-file-ID-first.
+  for (const auto& f : pin.version->levels[0]) {
+    s = f->reader->Get(key, read_seq, value, &is_tombstone);
+    if (s.ok() || is_tombstone || !s.IsNotFound()) {
+      return s;
+    }
+  }
+
+  // L1+: non-overlapping sorted levels; binary search checks at most 1 SSTable.
+  for (uint32_t level = 1; level < pin.version->num_levels(); ++level) {
+    const auto file = pin.version->FindFileInSortedLevel(level, key);
+    if (file == nullptr) {
+      continue;
+    }
+    s = file->reader->Get(key, read_seq, value, &is_tombstone);
     if (s.ok() || is_tombstone || !s.IsNotFound()) {
       return s;
     }
@@ -690,20 +1107,79 @@ Status DB::Flush() {
   return impl_->Flush();
 }
 
+Status DB::CompactLevel(uint32_t source_level) {
+  return impl_->CompactLevel(source_level);
+}
+
+Status DB::CompactAll() {
+  return impl_->CompactAll();
+}
+
+Status DB::WaitForBackgroundWork() {
+  return impl_->WaitForBackgroundWork();
+}
+
+const Snapshot* DB::GetSnapshot() {
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  const uint64_t seq = impl_->latest_seq.load(std::memory_order_acquire);
+  auto snap = std::make_unique<Snapshot>(Snapshot{seq});
+  const Snapshot* raw = snap.get();
+  impl_->active_snapshots.insert(seq);
+  impl_->snapshot_storage.emplace(raw, std::move(snap));
+  return raw;
+}
+
+void DB::ReleaseSnapshot(const Snapshot* snapshot) {
+  if (snapshot == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  const auto it = impl_->snapshot_storage.find(snapshot);
+  if (it == impl_->snapshot_storage.end()) {
+    return;
+  }
+  const auto seq_it = impl_->active_snapshots.find(it->second->seq);
+  if (seq_it != impl_->active_snapshots.end()) {
+    impl_->active_snapshots.erase(seq_it);
+  }
+  impl_->snapshot_storage.erase(it);
+}
+
+DBStats DB::GetLevelStats() const {
+  DBStats stats;
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  stats.flush_count = impl_->flush_count;
+  stats.compaction_count = impl_->compaction_count;
+  const uint32_t n = impl_->current_version->num_levels();
+  stats.levels.reserve(n);
+  for (uint32_t level = 0; level < n; ++level) {
+    LevelStats ls;
+    ls.level = level;
+    ls.file_count = impl_->current_version->levels[level].size();
+    ls.total_bytes = impl_->current_version->LevelBytes(level);
+    stats.levels.push_back(ls);
+  }
+  return stats;
+}
+
 std::unique_ptr<Iterator> DB::NewIterator(const ReadOptions& options) const {
   uint64_t read_seq = 0;
-  const std::shared_ptr<const DbSnapshotState> snapshot =
-      impl_->CaptureState(options.snapshot_seq, &read_seq);
+  auto pin = std::make_shared<ReadPin>(
+      impl_->CaptureReadPin(options.snapshot_seq, &read_seq));
 
   std::vector<std::unique_ptr<InternalIterator>> children;
-  children.reserve(1 + snapshot->sstables->size());
-  children.push_back(snapshot->active_memtable->NewIterator());
-  for (const auto& sst : *snapshot->sstables) {
-    children.push_back(sst->NewIterator());
+  children.push_back(pin->active_mem->NewIterator());
+  if (pin->imm_mem != nullptr) {
+    children.push_back(pin->imm_mem->NewIterator());
+  }
+  for (const auto& level_files : pin->version->levels) {
+    for (const auto& f : level_files) {
+      children.push_back(f->reader->NewIterator());
+    }
   }
 
   return std::make_unique<DBIterator>(
-      NewMergingIterator(std::move(children)), read_seq, snapshot);
+      NewMergingIterator(std::move(children)), read_seq, pin);
 }
 
 uint64_t DB::LatestSequence() const noexcept {
