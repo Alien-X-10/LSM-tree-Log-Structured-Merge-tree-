@@ -20,6 +20,7 @@ add_library(lsm_engine STATIC
     src/memtable/memtable.cc
     src/storage/internal_key.cc
     src/storage/merging_iterator.cc
+    src/storage/version_set.cc
     src/sstable/bloom_filter.cc
     src/sstable/block.cc
     src/sstable/sstable.cc
@@ -63,6 +64,7 @@ add_executable(lsm_tests
     tests/bloom_and_block_test.cc
     tests/sstable_test.cc
     tests/differential_test.cc
+    tests/manifest_test.cc
 )
 
 target_link_libraries(lsm_tests
