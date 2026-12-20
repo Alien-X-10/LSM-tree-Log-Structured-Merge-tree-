@@ -87,3 +87,52 @@ target_compile_options(lsm_tests
 
 include(GoogleTest)
 gtest_discover_tests(lsm_tests)
+
+add_executable(lsm_crash_worker
+    tools/lsm_crash_worker.cc
+)
+target_include_directories(lsm_crash_worker
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+target_link_libraries(lsm_crash_worker
+    PRIVATE
+        lsm_engine
+)
+target_compile_options(lsm_crash_worker
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
+add_executable(lsm_crash_harness
+    tools/lsm_crash_harness.cc
+)
+target_include_directories(lsm_crash_harness
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+target_link_libraries(lsm_crash_harness
+    PRIVATE
+        lsm_engine
+)
+target_compile_options(lsm_crash_harness
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
+if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
+    add_test(
+        NAME CrashHarnessSmoke
+        COMMAND lsm_crash_harness
+            --worker $<TARGET_FILE:lsm_crash_worker>
+            --cycles 10
+            --sync-mode sync
+    )
+    set_tests_properties(CrashHarnessSmoke PROPERTIES TIMEOUT 120)
+endif()
