@@ -1,0 +1,7 @@
+date_utc: 2026-12-20T20:51:53Z
+kernel: Linux 6.18.58.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+cpu_model: Intel(R) Core(TM) i3-10110U CPU @ 2.10GHz
+cpu_cores: 4
+memory_total: 5.7Gi
+compiler: g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+tmp_fs: ext4 (/dev/sdd)
