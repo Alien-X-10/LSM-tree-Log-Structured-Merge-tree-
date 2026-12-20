@@ -988,7 +988,8 @@ Status DB::Open(const Options& options,
             [](const FileEntry& a, const FileEntry& b) { return a.id < b.id; });
 
   auto active_mem = std::make_shared<MemTable>();
-  uint64_t max_seq = versions->last_sequence();
+  const uint64_t flushed_last_seq = versions->last_sequence();
+  uint64_t max_seq = flushed_last_seq;
   bool has_unflushed_entries = false;
   for (const auto& fe : wal_files) {
     std::unique_ptr<WALReader> reader;
@@ -997,6 +998,11 @@ Status DB::Open(const Options& options,
       return s;
     }
     s = reader->Replay([&](const WalRecord& record) {
+      // Skip records already committed to SSTables so stale duplicate WAL
+      // entries can never enter active_mem and shadow newer SSTable versions.
+      if (record.seq_no <= flushed_last_seq) {
+        return Status::Ok();
+      }
       const Status add_status = active_mem->Add(
           record.seq_no, record.op_type, record.key, record.value);
       if (!add_status.ok()) {

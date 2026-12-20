@@ -42,6 +42,28 @@ Status MakeIOError(const std::string& context, int err) {
   return Status::IOError(context + ": " + std::system_category().message(err));
 }
 
+bool ParseWalFileName(const std::string& filename, uint64_t* id_out) noexcept {
+  constexpr std::string_view kExt = ".wal";
+  if (filename.size() <= kExt.size() ||
+      filename.compare(filename.size() - kExt.size(), kExt.size(), kExt) != 0) {
+    return false;
+  }
+  const std::string_view digits(filename.data(), filename.size() - kExt.size());
+  uint64_t value = 0;
+  for (char ch : digits) {
+    if (!std::isdigit(static_cast<unsigned char>(ch))) {
+      return false;
+    }
+    const uint64_t digit = static_cast<uint64_t>(ch - '0');
+    if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10u) {
+      return false;
+    }
+    value = value * 10u + digit;
+  }
+  *id_out = value;
+  return true;
+}
+
 Status WriteAll(int fd, const char* data, size_t len) {
   size_t total = 0;
   while (total < len) {
@@ -485,14 +507,16 @@ Status VersionSet::WriteSnapshotManifest(uint64_t manifest_id,
                                          int* fd_out) const {
   const std::filesystem::path manifest_path =
       db_dir_ / ManifestFileName(manifest_id);
+  std::filesystem::path tmp_path = manifest_path;
+  tmp_path += ".tmp";
   int fd = -1;
-  while ((fd = ::open(manifest_path.c_str(),
+  while ((fd = ::open(tmp_path.c_str(),
                       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
                       0644)) < 0) {
     if (errno == EINTR) {
       continue;
     }
-    return MakeIOError("open manifest failed for " + manifest_path.string(),
+    return MakeIOError("open manifest tmp failed for " + tmp_path.string(),
                        errno);
   }
 
@@ -515,6 +539,14 @@ Status VersionSet::WriteSnapshotManifest(uint64_t manifest_id,
     const Status close_status = CloseFd(fd);
     (void)close_status;
     return s;
+  }
+
+  if (::rename(tmp_path.c_str(), manifest_path.c_str()) != 0) {
+    const int err = errno;
+    const Status close_status = CloseFd(fd);
+    (void)close_status;
+    return MakeIOError("rename manifest tmp failed for " + manifest_path.string(),
+                       err);
   }
 
   // Ensure the new manifest directory entry is durable before CURRENT swap.
@@ -852,6 +884,30 @@ Status VersionSet::Recover() {
     return s;
   }
 
+  // Account for any live WAL files (id >= recovered_log_number) that were
+  // created before a crash (e.g. concurrent compaction allocated SSTable IDs
+  // before FreezeMemTableLocked allocated a higher WAL ID, and neither edit
+  // committed to MANIFEST yet). Otherwise next_file_id_ could wrap back onto
+  // an active WAL ID and cause ExecuteFlush to unlink the active WAL.
+  for (const auto& entry : std::filesystem::directory_iterator(db_dir_, ec)) {
+    if (ec) {
+      return Status::IOError("directory iteration failed during manifest recover: " +
+                             ec.message());
+    }
+    uint64_t wal_id = 0;
+    if (ParseWalFileName(entry.path().filename().string(), &wal_id) &&
+        wal_id >= recovered_log_number) {
+      max_seen_id = std::max(max_seen_id, wal_id);
+    }
+  }
+  if (ec) {
+    return Status::IOError("directory iteration failed during manifest recover: " +
+                           ec.message());
+  }
+
+  if (max_seen_id >= std::numeric_limits<uint64_t>::max() - 1u) {
+    return Status::Corruption("file ID space exhausted during manifest recovery");
+  }
   const uint64_t safe_next_id =
       std::max(recovered_next_file_id, max_seen_id + 1);
   const uint64_t new_manifest_id = safe_next_id;
